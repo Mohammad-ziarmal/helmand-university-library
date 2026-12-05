@@ -23,10 +23,175 @@ class BooksScreen extends StatefulWidget {
 class _BooksScreenState extends State<BooksScreen> {
   late Future<List<dynamic>> _future;
 
+  // Search + filters (university books only — the reading list has no
+  // faculty/department, so it keeps the plain list).
+  final _search = TextEditingController();
+  String _query = '';
+  List<FacultyRow> _faculties = [];
+  List<DepartmentRow> _departments = [];
+  String? _facultyId; // null = ټول
+  String? _departmentId; // null = ټول
+
   @override
   void initState() {
     super.initState();
     _reload();
+    if (widget.kind == BookKind.university) {
+      // Faculties + departments for the filter dropdowns — the same
+      // Supabase tables the book-edit form already uses.
+      // A failure here only leaves the dropdowns empty; search still works.
+      SupabaseService.fetchFaculties().then((faculties) async {
+        final all = <DepartmentRow>[];
+        for (final f in faculties) {
+          try {
+            all.addAll(await SupabaseService.fetchDepartments(f.id));
+          } catch (_) {}
+        }
+        if (mounted) {
+          setState(() {
+            _faculties = faculties;
+            _departments = all;
+          });
+        }
+      }).catchError((_) {});
+    }
+  }
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  /// A book matches when it passes the search text AND both filters.
+  List<dynamic> _filtered(List<dynamic> items) {
+    final q = _query.trim().toLowerCase();
+    final deptFaculty = {
+      for (final d in _departments) d.id: d.facultyId,
+    };
+    return items.where((item) {
+      final isBook = item is BookRow;
+      final title = isBook ? item.title : (item as ReadingBookRow).title;
+      final titlePs = isBook
+          ? (item.titlePs ?? '')
+          : ((item as ReadingBookRow).titlePs ?? '');
+      final author = isBook ? item.author : (item as ReadingBookRow).author;
+      if (q.isNotEmpty) {
+        if (!'$title $titlePs $author'.toLowerCase().contains(q)) {
+          return false;
+        }
+      }
+      if (isBook) {
+        if (_departmentId != null && item.departmentId != _departmentId) {
+          return false;
+        }
+        if (_facultyId != null &&
+            deptFaculty[item.departmentId] != _facultyId) {
+          return false;
+        }
+      }
+      return true;
+    }).toList();
+  }
+
+  /// Departments offered in the department dropdown: only the chosen
+  /// faculty's departments, or all of them when no faculty is chosen.
+  List<DepartmentRow> get _departmentOptions => _facultyId == null
+      ? _departments
+      : _departments.where((d) => d.facultyId == _facultyId).toList();
+
+  void _clearFilters() {
+    setState(() {
+      _search.clear();
+      _query = '';
+      _facultyId = null;
+      _departmentId = null;
+    });
+  }
+
+  /// Search box + faculty/department dropdowns above the book list
+  /// (university books only).
+  Widget _buildFilters() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+      child: Column(
+        children: [
+          TextField(
+            controller: _search,
+            onChanged: (v) => setState(() => _query = v),
+            decoration: InputDecoration(
+              hintText: 'د کتاب نوم یا لیکوال وپلټه...',
+              prefixIcon: const Icon(Icons.search),
+              suffixIcon: _query.isEmpty
+                  ? null
+                  : IconButton(
+                      icon: const Icon(Icons.clear),
+                      onPressed: () => setState(() {
+                        _search.clear();
+                        _query = '';
+                      }),
+                    ),
+              border: const OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: DropdownButtonFormField<String>(
+                  initialValue: _facultyId,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: 'پوهنځی',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: [
+                    const DropdownMenuItem<String>(
+                      value: null,
+                      child: Text('ټول'),
+                    ),
+                    ..._faculties.map(
+                      (f) => DropdownMenuItem<String>(
+                        value: f.id,
+                        child: Text(f.namePs),
+                      ),
+                    ),
+                  ],
+                  onChanged: (v) => setState(() {
+                    _facultyId = v;
+                    _departmentId = null;
+                  }),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: DropdownButtonFormField<String>(
+                  initialValue: _departmentId,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: 'څانګه',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: [
+                    const DropdownMenuItem<String>(
+                      value: null,
+                      child: Text('ټول'),
+                    ),
+                    ..._departmentOptions.map(
+                      (d) => DropdownMenuItem<String>(
+                        value: d.id,
+                        child: Text(d.namePs),
+                      ),
+                    ),
+                  ],
+                  onChanged: (v) => setState(() => _departmentId = v),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
   }
 
   void _reload() {
@@ -90,30 +255,72 @@ class _BooksScreenState extends State<BooksScreen> {
         },
         child: const Icon(Icons.add),
       ),
-      body: FutureBuilder<List<dynamic>>(
-        future: _future,
-        builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
-            return const Center(child: CircularProgressIndicator());
-          }
-          if (snapshot.hasError) {
-            return Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Text('تېروتنه: ${snapshot.error}'),
-              ),
-            );
-          }
-          final items = snapshot.data ?? [];
-          if (items.isEmpty) {
-            return const Center(
-              child: Text('تر اوسه هېڅ کتاب نشته — د + تڼۍ وکاروئ.'),
-            );
-          }
-          return ListView.builder(
-            itemCount: items.length,
-            itemBuilder: (context, index) {
-              final item = items[index];
+      body: Column(
+        children: [
+          if (isUniversity) _buildFilters(),
+          Expanded(
+            child: FutureBuilder<List<dynamic>>(
+              future: _future,
+              builder: (context, snapshot) {
+                if (snapshot.connectionState == ConnectionState.waiting) {
+                  return const Center(child: CircularProgressIndicator());
+                }
+                if (snapshot.hasError) {
+                  return Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Text('تېروتنه: ${snapshot.error}'),
+                    ),
+                  );
+                }
+                final items = snapshot.data ?? [];
+                if (items.isEmpty) {
+                  return const Center(
+                    child: Text('تر اوسه هېڅ کتاب نشته — د + تڼۍ وکاروئ.'),
+                  );
+                }
+                final filtered = _filtered(items);
+                return Column(
+                  children: [
+                    if (isUniversity)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                        child: Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(
+                            filtered.length == items.length
+                                ? '${items.length} کتابونه'
+                                : '${filtered.length} کتابونه (ټول: ${items.length})',
+                            style: const TextStyle(
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ),
+                    if (filtered.isEmpty)
+                      Expanded(
+                        child: Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Text('هېڅ کتاب ونه موندل شو'),
+                              const SizedBox(height: 8),
+                              TextButton(
+                                onPressed: _clearFilters,
+                                child: const Text(
+                                  'سرچ او فلټرونه پاک کړئ',
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                    else
+                      Expanded(
+                        child: ListView.builder(
+                          itemCount: filtered.length,
+                          itemBuilder: (context, index) {
+                            final item = filtered[index];
               final title = item is BookRow ? item.title : (item as ReadingBookRow).title;
               final author =
                   item is BookRow ? item.author : (item as ReadingBookRow).author;
@@ -157,9 +364,15 @@ class _BooksScreenState extends State<BooksScreen> {
                   ),
                 ),
               );
-            },
-          );
-        },
+                          },
+                        ),
+                      ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ],
       ),
     );
   }
