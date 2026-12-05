@@ -10,6 +10,7 @@ import 'package:provider/provider.dart';
 
 import 'screens/dashboard_screen.dart';
 import 'screens/login_screen.dart';
+import 'screens/mfa_verify_screen.dart';
 import 'screens/setup_screen.dart';
 import 'services/supabase_service.dart';
 
@@ -92,6 +93,8 @@ class HelmandAdminApp extends StatelessWidget {
 ///
 /// * Supabase not connected -> setup instructions.
 /// * Not signed in -> login.
+/// * Signed in with password only (AAL1) and a verified TOTP factor
+///   -> the 6-digit code screen.
 /// * Signed in -> dashboard.
 class RootScreen extends StatelessWidget {
   const RootScreen({super.key});
@@ -101,6 +104,7 @@ class RootScreen extends StatelessWidget {
     final state = context.watch<AdminState>();
     if (!state.configured) return const SetupScreen();
     if (!state.signedIn) return const LoginScreen();
+    if (state.needsMfa) return const MfaVerifyScreen();
     return const DashboardScreen();
   }
 }

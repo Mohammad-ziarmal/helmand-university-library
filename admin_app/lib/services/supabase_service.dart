@@ -16,6 +16,7 @@ import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../models/models.dart';
+import 'mfa_service.dart';
 
 const _supabaseUrl = String.fromEnvironment('SUPABASE_URL');
 const _supabaseAnonKey = String.fromEnvironment('SUPABASE_ANON_KEY');
@@ -603,6 +604,11 @@ class AdminState extends ChangeNotifier {
   bool _signedIn = false;
   bool get signedIn => _signedIn;
 
+  /// True when the admin is signed in with password only (AAL1) but
+  /// has a verified TOTP factor — the code screen must come first.
+  bool _needsMfa = false;
+  bool get needsMfa => _needsMfa;
+
   String? _error;
   String? get error => _error;
 
@@ -616,12 +622,36 @@ class AdminState extends ChangeNotifier {
       if (SupabaseService.isConfigured) {
         SupabaseService.client.auth.onAuthStateChange.listen((event) {
           _signedIn = event.session != null;
+          if (!_signedIn) _needsMfa = false;
           notifyListeners();
         });
+      }
+      if (_signedIn) {
+        // App restarted with an existing session: it may be AAL1
+        // with a verified factor waiting for its code.
+        refreshMfaStatus();
       }
     } catch (_) {
       _signedIn = false;
     }
+  }
+
+  /// Re-check whether the current session still owes a TOTP code.
+  /// Never throws: on any error the admin keeps password-only access.
+  Future<void> refreshMfaStatus() async {
+    if (!_signedIn) return;
+    try {
+      _needsMfa = await MfaService.needsVerification();
+    } catch (_) {
+      _needsMfa = false;
+    }
+    notifyListeners();
+  }
+
+  /// Called after the TOTP code is verified — the session is AAL2.
+  void mfaVerified() {
+    _needsMfa = false;
+    notifyListeners();
   }
 
   Future<bool> signIn(String email, String password) async {
@@ -631,6 +661,9 @@ class AdminState extends ChangeNotifier {
     try {
       await SupabaseService.signIn(email, password);
       _signedIn = true;
+      // If a verified TOTP factor exists, the session is only AAL1
+      // and the code screen must follow before the dashboard.
+      _needsMfa = await MfaService.needsVerification();
       return true;
     } catch (e) {
       _error = e.toString();
@@ -646,6 +679,7 @@ class AdminState extends ChangeNotifier {
       await SupabaseService.signOut();
     } catch (_) {}
     _signedIn = false;
+    _needsMfa = false;
     notifyListeners();
   }
 }

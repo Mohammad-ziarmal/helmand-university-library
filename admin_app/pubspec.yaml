@@ -1,7 +1,7 @@
 name: admin_app
 description: "Helmand University Digital Library - Admin App (separate, managers only)"
 publish_to: "none"
-version: 1.0.0+7
+version: 1.0.0+8
 
 environment:
   sdk: ">=3.3.0 <4.0.0"
@@ -19,6 +19,9 @@ dependencies:
   # For the catalogue seed (Build 38): network errors from Supabase
   # surface as ClientException from this package.
   http: ^1.2.0
+  # QR code for TOTP enrollment (Build 41): the admin scans it with a
+  # free authenticator app. Pure Dart, no native code.
+  qr_flutter: ^4.1.0
   # Supabase Auth + Database + Storage for the Admin App.
   # Keys are NEVER in this code: pass them with
   # --dart-define SUPABASE_URL / SUPABASE_ANON_KEY
