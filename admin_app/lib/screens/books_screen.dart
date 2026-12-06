@@ -50,6 +50,13 @@ class _BooksScreenState extends State<BooksScreen> {
   List<DepartmentRow> _departments = [];
   bool _facultiesLoaded = false;
 
+  // Book -> linked subject ids + subject id -> subject (name and
+  // credits), loaded once for the books list. A failure here only
+  // means no credits are shown; the list still works.
+  Map<String, List<String>> _bookSubjects = {};
+  Map<String, SubjectRow> _subjectsById = {};
+  bool _linksLoaded = false;
+
   // Drill-down position. Level 0 faculties, 1 departments,
   // 2 semesters, 3 books. Level 3 with all three null is
   // «ټول کتابونه» (every book, including books with no department).
@@ -84,7 +91,43 @@ class _BooksScreenState extends State<BooksScreen> {
       }).catchError((_) {
         if (mounted) setState(() => _facultiesLoaded = true);
       });
+      // Book -> subject links + subjects (name, credits) for the
+      // books list, in two bulk queries. Pre-loaded while the admin
+      // drills down, so the books level shows credits at once.
+      _loadLinks();
     }
+  }
+
+  /// Load all book_subjects links + all subjects (id, name,
+  /// credits). A failure only leaves the maps empty — books still
+  /// list, just without a subject / credits line.
+  Future<void> _loadLinks() async {
+    try {
+      final links = await SupabaseService.fetchAllBookSubjects();
+      final subjects = await SupabaseService.fetchAllSubjectsById();
+      if (mounted) {
+        setState(() {
+          _bookSubjects = links;
+          _subjectsById = subjects;
+          _linksLoaded = true;
+        });
+      }
+    } catch (_) {
+      if (mounted) setState(() => _linksLoaded = true);
+    }
+  }
+
+  /// The book's FIRST linked subject (name + credits), or null when
+  /// the book has no linked subject. Credits come from the real
+  /// subjects data — never invented.
+  SubjectRow? _firstLinkedSubject(BookRow book) {
+    final ids = _bookSubjects[book.id];
+    if (ids == null || ids.isEmpty) return null;
+    for (final id in ids) {
+      final subject = _subjectsById[id];
+      if (subject != null) return subject;
+    }
+    return null;
   }
 
   @override
@@ -423,13 +466,49 @@ class _BooksScreenState extends State<BooksScreen> {
         ? item.isArchived
         : (item as ReadingBookRow).isArchived;
     final downloads = item is BookRow ? item.downloadCount : null;
+    // The book's linked subject (name + real credits). University
+    // books only — reading books have no subject links. No linked
+    // subject -> no second line at all (never a fake number).
+    final linked =
+        item is BookRow ? _firstLinkedSubject(item) : null;
     return Card(
       margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       child: ListTile(
         leading: const CircleAvatar(child: Icon(Icons.menu_book)),
         title: Text(title),
-        subtitle: Text(
-          '$author${downloads != null ? ' — ډاونلوډ: $downloads' : ''}${archived ? ' — آرشیف' : ''}',
+        subtitle: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '$author${downloads != null ? ' — ډاونلوډ: $downloads' : ''}${archived ? ' — آرشیف' : ''}',
+            ),
+            if (linked != null) ...[
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    linked.name,
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  // Credits only when the subject really has them
+                  // (credits 0 in the database means unknown, so no
+                  // «۰ کریډیټ» is ever shown).
+                  if (linked.credits > 0)
+                    Chip(
+                      label: Text('${linked.credits} کریډیټ'),
+                      labelPadding:
+                          const EdgeInsets.symmetric(horizontal: 4),
+                      visualDensity: VisualDensity.compact,
+                      materialTapTargetSize:
+                          MaterialTapTargetSize.shrinkWrap,
+                    ),
+                ],
+              ),
+            ],
+          ],
         ),
         trailing: Row(
           mainAxisSize: MainAxisSize.min,

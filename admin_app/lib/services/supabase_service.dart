@@ -323,6 +323,39 @@ class SupabaseService {
         .toList();
   }
 
+  /// ALL book -> subject links in one query, for the books list:
+  /// book id -> its linked subject ids (in link order). Lets the
+  /// list show each book's subject + credits without one query
+  /// per book.
+  static Future<Map<String, List<String>>> fetchAllBookSubjects() async {
+    _requireConfigured();
+    final rows = await client
+        .from('book_subjects')
+        .select('book_id, subject_id');
+    final map = <String, List<String>>{};
+    for (final e in (rows as List)) {
+      final m = e as Map<String, dynamic>;
+      final bookId = m['book_id'] as String? ?? '';
+      final subjectId = m['subject_id'] as String? ?? '';
+      if (bookId.isEmpty || subjectId.isEmpty) continue;
+      (map[bookId] ??= []).add(subjectId);
+    }
+    return map;
+  }
+
+  /// ALL subjects (id, name, credits) in one query, for resolving
+  /// book -> subject names + credits on the books list.
+  static Future<Map<String, SubjectRow>> fetchAllSubjectsById() async {
+    _requireConfigured();
+    final rows = await client.from('subjects').select('id, name, credits');
+    final map = <String, SubjectRow>{};
+    for (final e in (rows as List)) {
+      final s = SubjectRow.fromMap(e as Map<String, dynamic>);
+      if (s.id.isNotEmpty) map[s.id] = s;
+    }
+    return map;
+  }
+
   static Future<void> linkBookToSubject(
     String bookId,
     String subjectId,
