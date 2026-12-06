@@ -20,26 +20,53 @@ class BooksScreen extends StatefulWidget {
   State<BooksScreen> createState() => _BooksScreenState();
 }
 
+// Drill-down navigation for university books, mirroring the student
+// library app: faculties -> departments -> semesters -> books.
+// The reading list keeps the old flat list (no faculty/department).
+//
+// Card colours cycle red, yellow, blue, brown, green, like the
+// student app, so neighbouring cards differ.
+const List<Color> _cardPalette = [
+  Color(0xFFC62828),
+  Color(0xFFF9A825),
+  Color(0xFF1565C0),
+  Color(0xFF6D4C41),
+  Color(0xFF2E7D32),
+];
+
+Color _paletteOnColor(Color color) =>
+    color == const Color(0xFFF9A825) ? const Color(0xFF3E2723) : Colors.white;
+
 class _BooksScreenState extends State<BooksScreen> {
   late Future<List<dynamic>> _future;
 
-  // Search + filters (university books only — the reading list has no
-  // faculty/department, so it keeps the plain list).
+  // Search on the books level only (university books).
   final _search = TextEditingController();
   String _query = '';
+
+  // Faculties + all departments, loaded once (the same Supabase
+  // tables the book-edit form already uses).
   List<FacultyRow> _faculties = [];
   List<DepartmentRow> _departments = [];
-  String? _facultyId; // null = ټول
-  String? _departmentId; // null = ټول
+  bool _facultiesLoaded = false;
+
+  // Drill-down position. Level 0 faculties, 1 departments,
+  // 2 semesters, 3 books. Level 3 with all three null is
+  // «ټول کتابونه» (every book, including books with no department).
+  int _level = 0;
+  FacultyRow? _faculty;
+  DepartmentRow? _department;
+  int? _semester;
 
   @override
   void initState() {
     super.initState();
     _reload();
     if (widget.kind == BookKind.university) {
-      // Faculties + departments for the filter dropdowns — the same
+      // Faculties + departments for the drill-down — the same
       // Supabase tables the book-edit form already uses.
-      // A failure here only leaves the dropdowns empty; search still works.
+      // A failure here only leaves the lists empty; an error text
+      // is shown instead of the faculty cards.
       SupabaseService.fetchFaculties().then((faculties) async {
         final all = <DepartmentRow>[];
         for (final f in faculties) {
@@ -51,9 +78,12 @@ class _BooksScreenState extends State<BooksScreen> {
           setState(() {
             _faculties = faculties;
             _departments = all;
+            _facultiesLoaded = true;
           });
         }
-      }).catchError((_) {});
+      }).catchError((_) {
+        if (mounted) setState(() => _facultiesLoaded = true);
+      });
     }
   }
 
@@ -63,12 +93,40 @@ class _BooksScreenState extends State<BooksScreen> {
     super.dispose();
   }
 
-  /// A book matches when it passes the search text AND both filters.
+  /// Semester count for a department, from the departments table.
+  /// Falls back to 8, and 10 for general-vet (DVM, 10 semesters).
+  int _semesterCount(DepartmentRow dept) {
+    if (dept.semesters > 0) return dept.semesters;
+    return dept.code == 'general-vet' ? 10 : 8;
+  }
+
+  /// Department id -> faculty id, for faculty book counts.
+  Map<String, String> get _deptFaculty => {
+        for (final d in _departments) d.id: d.facultyId,
+      };
+
+  /// Books in the current drill-down scope (faculty / department /
+  /// semester), ignoring the search text.
+  List<BookRow> _scoped(List<BookRow> items) {
+    return items.where((book) {
+      if (_faculty != null &&
+          _deptFaculty[book.departmentId] != _faculty!.id) {
+        return false;
+      }
+      if (_department != null && book.departmentId != _department!.id) {
+        return false;
+      }
+      if (_semester != null && book.semesterNumber != _semester) {
+        return false;
+      }
+      return true;
+    }).toList();
+  }
+
+  /// A book matches when it is in scope AND matches the search text
+  /// (title in English or Pashto, or author).
   List<dynamic> _filtered(List<dynamic> items) {
     final q = _query.trim().toLowerCase();
-    final deptFaculty = {
-      for (final d in _departments) d.id: d.facultyId,
-    };
     return items.where((item) {
       final isBook = item is BookRow;
       final title = isBook ? item.title : (item as ReadingBookRow).title;
@@ -82,11 +140,15 @@ class _BooksScreenState extends State<BooksScreen> {
         }
       }
       if (isBook) {
-        if (_departmentId != null && item.departmentId != _departmentId) {
+        final book = item as BookRow;
+        if (_faculty != null &&
+            _deptFaculty[book.departmentId] != _faculty!.id) {
           return false;
         }
-        if (_facultyId != null &&
-            deptFaculty[item.departmentId] != _facultyId) {
+        if (_department != null && book.departmentId != _department!.id) {
+          return false;
+        }
+        if (_semester != null && book.semesterNumber != _semester) {
           return false;
         }
       }
@@ -94,103 +156,358 @@ class _BooksScreenState extends State<BooksScreen> {
     }).toList();
   }
 
-  /// Departments offered in the department dropdown: only the chosen
-  /// faculty's departments, or all of them when no faculty is chosen.
-  List<DepartmentRow> get _departmentOptions => _facultyId == null
-      ? _departments
-      : _departments.where((d) => d.facultyId == _facultyId).toList();
-
-  void _clearFilters() {
+  void _clearSearch() {
     setState(() {
       _search.clear();
       _query = '';
-      _facultyId = null;
-      _departmentId = null;
     });
   }
 
-  /// Search box + faculty/department dropdowns above the book list
-  /// (university books only).
-  Widget _buildFilters() {
+  /// One step back up the drill-down (faculties <- departments <-
+  /// semesters <- books).
+  void _goUp() {
+    setState(() {
+      if (_level == 3) {
+        if (_semester != null) {
+          _semester = null;
+          _level = 2;
+        } else if (_department != null) {
+          _department = null;
+          _level = 1;
+        } else {
+          _faculty = null;
+          _level = 0;
+        }
+      } else if (_level == 2) {
+        _department = null;
+        _semester = null;
+        _level = 1;
+      } else if (_level == 1) {
+        _faculty = null;
+        _department = null;
+        _semester = null;
+        _level = 0;
+      }
+    });
+  }
+
+  /// AppBar title: the breadcrumb path, e.g.
+  /// «پوهنځی / څانګه / سمستر ۳».
+  String get _appBarTitle {
+    if (widget.kind != BookKind.university) return 'د مطالعې کتابونه';
+    switch (_level) {
+      case 0:
+        return 'درسي کتابونه';
+      case 1:
+        return _faculty?.namePs ?? 'درسي کتابونه';
+      case 2:
+        return '${_faculty?.namePs ?? ''} / ${_department?.namePs ?? ''}';
+      default:
+        if (_faculty == null &&
+            _department == null &&
+            _semester == null) {
+          return 'ټول کتابونه';
+        }
+        final parts = <String>[];
+        if (_faculty != null) parts.add(_faculty!.namePs);
+        if (_department != null) parts.add(_department!.namePs);
+        if (_semester != null) parts.add('سمستر $_semester');
+        return parts.join(' / ');
+    }
+  }
+
+  /// One navigation card: coloured icon, bold name, small count
+  /// subtitle, chevron — the same style as the student app.
+  Widget _navCard({
+    required int index,
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required VoidCallback onTap,
+  }) {
+    final color = _cardPalette[index % _cardPalette.length];
+    return Card(
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      child: ListTile(
+        leading: CircleAvatar(
+          backgroundColor: color,
+          child: Icon(icon, color: _paletteOnColor(color)),
+        ),
+        title: Text(
+          title,
+          style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.bold,
+              ),
+        ),
+        subtitle: Text(subtitle),
+        trailing: const Icon(Icons.arrow_forward_ios, size: 16),
+        onTap: onTap,
+      ),
+    );
+  }
+
+  /// Level 0: all faculties, plus a «ټول کتابونه» card at the end
+  /// for every book (including books with no department set).
+  Widget _buildFacultiesLevel(List<BookRow> books) {
+    if (!_facultiesLoaded) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_faculties.isEmpty) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(24),
+          child: Text('پوهنځی ونه شوې ښودلای — انټرنېټ وګورئ'),
+        ),
+      );
+    }
+    return ListView.builder(
+      itemCount: _faculties.length + 1,
+      itemBuilder: (context, index) {
+        if (index == _faculties.length) {
+          return _navCard(
+            index: index,
+            icon: Icons.menu_book,
+            title: 'ټول کتابونه',
+            subtitle: '${books.length} کتابونه',
+            onTap: () => setState(() {
+              _faculty = null;
+              _department = null;
+              _semester = null;
+              _clearSearch();
+              _level = 3;
+            }),
+          );
+        }
+        final faculty = _faculties[index];
+        final deptCount = _departments
+            .where((d) => d.facultyId == faculty.id)
+            .length;
+        final bookCount = books
+            .where(
+              (b) =>
+                  b.departmentId != null &&
+                  _deptFaculty[b.departmentId] == faculty.id,
+            )
+            .length;
+        return _navCard(
+          index: index,
+          icon: Icons.school,
+          title: faculty.namePs,
+          subtitle: 'څانګې: $deptCount • کتابونه: $bookCount',
+          onTap: () => setState(() {
+            _faculty = faculty;
+            _department = null;
+            _semester = null;
+            _level = 1;
+          }),
+        );
+      },
+    );
+  }
+
+  /// Level 1: the chosen faculty's departments.
+  Widget _buildDepartmentsLevel(List<BookRow> books) {
+    final faculty = _faculty;
+    if (faculty == null) return const SizedBox.shrink();
+    final list =
+        _departments.where((d) => d.facultyId == faculty.id).toList();
+    if (list.isEmpty) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(24),
+          child: Text('په دې پوهنځی کې تر اوسه هېڅ څانګه نشته.'),
+        ),
+      );
+    }
+    return ListView.builder(
+      itemCount: list.length,
+      itemBuilder: (context, index) {
+        final dept = list[index];
+        final semesters = _semesterCount(dept);
+        final bookCount =
+            books.where((b) => b.departmentId == dept.id).length;
+        return _navCard(
+          index: index,
+          icon: Icons.account_balance,
+          title: dept.namePs,
+          subtitle: 'سمسترونه: $semesters • کتابونه: $bookCount',
+          onTap: () => setState(() {
+            _department = dept;
+            _semester = null;
+            _level = semesters > 0 ? 2 : 3;
+          }),
+        );
+      },
+    );
+  }
+
+  /// Level 2: the department's semesters (سمستر ۱…N).
+  Widget _buildSemestersLevel(List<BookRow> books) {
+    final dept = _department;
+    if (dept == null) return const SizedBox.shrink();
+    final count = _semesterCount(dept);
+    return ListView.builder(
+      itemCount: count,
+      itemBuilder: (context, index) {
+        final semester = index + 1;
+        final bookCount = books
+            .where(
+              (b) =>
+                  b.departmentId == dept.id &&
+                  b.semesterNumber == semester,
+            )
+            .length;
+        final color = _cardPalette[index % _cardPalette.length];
+        return Card(
+          margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          child: ListTile(
+            leading: CircleAvatar(
+              backgroundColor: color,
+              child: Text(
+                '$semester',
+                style: TextStyle(
+                  color: _paletteOnColor(color),
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+            title: Text(
+              'سمستر $semester',
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.bold,
+                  ),
+            ),
+            subtitle: Text('کتابونه: $bookCount'),
+            trailing: const Icon(Icons.arrow_forward_ios, size: 16),
+            onTap: () => setState(() {
+              _semester = semester;
+              _clearSearch();
+              _level = 3;
+            }),
+          ),
+        );
+      },
+    );
+  }
+
+  /// Search box above the book list (books level only).
+  Widget _buildSearchBox() {
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
-      child: Column(
-        children: [
-          TextField(
-            controller: _search,
-            onChanged: (v) => setState(() => _query = v),
-            decoration: InputDecoration(
-              hintText: 'د کتاب نوم یا لیکوال وپلټه...',
-              prefixIcon: const Icon(Icons.search),
-              suffixIcon: _query.isEmpty
-                  ? null
-                  : IconButton(
-                      icon: const Icon(Icons.clear),
-                      onPressed: () => setState(() {
-                        _search.clear();
-                        _query = '';
-                      }),
+      child: TextField(
+        controller: _search,
+        onChanged: (v) => setState(() => _query = v),
+        decoration: InputDecoration(
+          hintText: 'د کتاب نوم یا لیکوال وپلټه...',
+          prefixIcon: const Icon(Icons.search),
+          suffixIcon: _query.isEmpty
+              ? null
+              : IconButton(
+                  icon: const Icon(Icons.clear),
+                  onPressed: _clearSearch,
+                ),
+          border: const OutlineInputBorder(),
+        ),
+      ),
+    );
+  }
+
+  /// One book card with edit / delete, as before.
+  Widget _bookCard(dynamic item) {
+    final title =
+        item is BookRow ? item.title : (item as ReadingBookRow).title;
+    final author =
+        item is BookRow ? item.author : (item as ReadingBookRow).author;
+    final id = item is BookRow ? item.id : (item as ReadingBookRow).id;
+    final archived = item is BookRow
+        ? item.isArchived
+        : (item as ReadingBookRow).isArchived;
+    final downloads = item is BookRow ? item.downloadCount : null;
+    return Card(
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      child: ListTile(
+        leading: const CircleAvatar(child: Icon(Icons.menu_book)),
+        title: Text(title),
+        subtitle: Text(
+          '$author${downloads != null ? ' — ډاونلوډ: $downloads' : ''}${archived ? ' — آرشیف' : ''}',
+        ),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            IconButton(
+              icon: const Icon(Icons.edit),
+              onPressed: () async {
+                final changed = await Navigator.of(context).push<bool>(
+                  MaterialPageRoute(
+                    builder: (_) => BookFormScreen(
+                      kind: widget.kind,
+                      existing: item,
                     ),
-              border: const OutlineInputBorder(),
+                  ),
+                );
+                if (changed == true) _reload();
+              },
+            ),
+            IconButton(
+              icon: const Icon(Icons.delete),
+              onPressed: () => _delete(id),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Level 3: the semester's books — search box, count line, and
+  /// the book cards with edit / delete, as before.
+  Widget _buildBooksLevel(List<BookRow> books) {
+    final scoped = _scoped(books);
+    final filtered = _filtered(books).whereType<BookRow>().toList();
+    return Column(
+      children: [
+        _buildSearchBox(),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: Text(
+              filtered.length == scoped.length
+                  ? '${scoped.length} کتابونه'
+                  : '${filtered.length} کتابونه (ټول: ${scoped.length})',
+              style: const TextStyle(fontWeight: FontWeight.bold),
             ),
           ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: DropdownButtonFormField<String>(
-                  initialValue: _facultyId,
-                  isExpanded: true,
-                  decoration: const InputDecoration(
-                    labelText: 'پوهنځی',
-                    border: OutlineInputBorder(),
+        ),
+        if (filtered.isEmpty)
+          Expanded(
+            child: Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    _query.isEmpty
+                        ? 'په دې ځای کې تر اوسه هېڅ کتاب نشته — د + تڼۍ وکاروئ.'
+                        : 'هېڅ کتاب ونه موندل شو',
                   ),
-                  items: [
-                    const DropdownMenuItem<String>(
-                      value: null,
-                      child: Text('ټول'),
-                    ),
-                    ..._faculties.map(
-                      (f) => DropdownMenuItem<String>(
-                        value: f.id,
-                        child: Text(f.namePs),
-                      ),
+                  if (_query.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    TextButton(
+                      onPressed: _clearSearch,
+                      child: const Text('سرچ پاک کړئ'),
                     ),
                   ],
-                  onChanged: (v) => setState(() {
-                    _facultyId = v;
-                    _departmentId = null;
-                  }),
-                ),
+                ],
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: DropdownButtonFormField<String>(
-                  initialValue: _departmentId,
-                  isExpanded: true,
-                  decoration: const InputDecoration(
-                    labelText: 'څانګه',
-                    border: OutlineInputBorder(),
-                  ),
-                  items: [
-                    const DropdownMenuItem<String>(
-                      value: null,
-                      child: Text('ټول'),
-                    ),
-                    ..._departmentOptions.map(
-                      (d) => DropdownMenuItem<String>(
-                        value: d.id,
-                        child: Text(d.namePs),
-                      ),
-                    ),
-                  ],
-                  onChanged: (v) => setState(() => _departmentId = v),
-                ),
-              ),
-            ],
+            ),
+          )
+        else
+          Expanded(
+            child: ListView.builder(
+              itemCount: filtered.length,
+              itemBuilder: (context, index) => _bookCard(filtered[index]),
+            ),
           ),
-        ],
-      ),
+      ],
     );
   }
 
@@ -240,150 +557,128 @@ class _BooksScreenState extends State<BooksScreen> {
   @override
   Widget build(BuildContext context) {
     final isUniversity = widget.kind == BookKind.university;
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(isUniversity ? 'درسي کتابونه' : 'د مطالعې کتابونه'),
-      ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: () async {
-          final changed = await Navigator.of(context).push<bool>(
-            MaterialPageRoute(
-              builder: (_) => BookFormScreen(kind: widget.kind),
-            ),
-          );
-          if (changed == true) _reload();
-        },
-        child: const Icon(Icons.add),
-      ),
-      body: Column(
-        children: [
-          if (isUniversity) _buildFilters(),
-          Expanded(
-            child: FutureBuilder<List<dynamic>>(
-              future: _future,
-              builder: (context, snapshot) {
-                if (snapshot.connectionState == ConnectionState.waiting) {
-                  return const Center(child: CircularProgressIndicator());
-                }
-                if (snapshot.hasError) {
-                  return Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Text('تېروتنه: ${snapshot.error}'),
+    return PopScope(
+      // Inside the drill-down, the system back button goes one level
+      // up instead of leaving the screen.
+      canPop: !isUniversity || _level == 0,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && isUniversity && _level > 0) _goUp();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          leading: (isUniversity && _level > 0)
+              ? IconButton(
+                  icon: const Icon(Icons.arrow_back),
+                  onPressed: _goUp,
+                )
+              : null,
+          title: Text(
+            _appBarTitle,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        floatingActionButton: (!isUniversity || _level == 3)
+            ? FloatingActionButton(
+                onPressed: () async {
+                  final changed = await Navigator.of(context).push<bool>(
+                    MaterialPageRoute(
+                      builder: (_) => BookFormScreen(
+                        kind: widget.kind,
+                        initialDepartmentId: _department?.id,
+                        initialSemester: _semester,
+                      ),
                     ),
                   );
-                }
-                final items = snapshot.data ?? [];
-                if (items.isEmpty) {
-                  return const Center(
-                    child: Text('تر اوسه هېڅ کتاب نشته — د + تڼۍ وکاروئ.'),
-                  );
-                }
-                final filtered = _filtered(items);
-                return Column(
-                  children: [
-                    if (isUniversity)
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                        child: Align(
-                          alignment: AlignmentDirectional.centerStart,
-                          child: Text(
-                            filtered.length == items.length
-                                ? '${items.length} کتابونه'
-                                : '${filtered.length} کتابونه (ټول: ${items.length})',
-                            style: const TextStyle(
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ),
-                      ),
-                    if (filtered.isEmpty)
-                      Expanded(
-                        child: Center(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Text('هېڅ کتاب ونه موندل شو'),
-                              const SizedBox(height: 8),
-                              TextButton(
-                                onPressed: _clearFilters,
-                                child: const Text(
-                                  'سرچ او فلټرونه پاک کړئ',
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      )
-                    else
-                      Expanded(
-                        child: ListView.builder(
-                          itemCount: filtered.length,
-                          itemBuilder: (context, index) {
-                            final item = filtered[index];
-              final title = item is BookRow ? item.title : (item as ReadingBookRow).title;
-              final author =
-                  item is BookRow ? item.author : (item as ReadingBookRow).author;
-              final id = item is BookRow ? item.id : (item as ReadingBookRow).id;
-              final archived = item is BookRow
-                  ? item.isArchived
-                  : (item as ReadingBookRow).isArchived;
-              final downloads =
-                  item is BookRow ? item.downloadCount : null;
-              return Card(
-                margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                child: ListTile(
-                  leading: const CircleAvatar(child: Icon(Icons.menu_book)),
-                  title: Text(title),
-                  subtitle: Text(
-                    '$author${downloads != null ? ' — ډاونلوډ: $downloads' : ''}${archived ? ' — آرشیف' : ''}',
-                  ),
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      IconButton(
-                        icon: const Icon(Icons.edit),
-                        onPressed: () async {
-                          final changed =
-                              await Navigator.of(context).push<bool>(
-                            MaterialPageRoute(
-                              builder: (_) => BookFormScreen(
-                                kind: widget.kind,
-                                existing: item,
-                              ),
-                            ),
-                          );
-                          if (changed == true) _reload();
-                        },
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.delete),
-                        onPressed: () => _delete(id),
-                      ),
-                    ],
-                  ),
-                ),
-              );
-                          },
-                        ),
-                      ),
-                  ],
-                );
-              },
-            ),
-          ),
-        ],
+                  if (changed == true) _reload();
+                },
+                child: const Icon(Icons.add),
+              )
+            : null,
+        body: isUniversity ? _buildUniversityBody() : _buildReadingBody(),
       ),
+    );
+  }
+
+  /// University books: one FutureBuilder, then the drill-down level.
+  Widget _buildUniversityBody() {
+    return FutureBuilder<List<dynamic>>(
+      future: _future,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState == ConnectionState.waiting) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        if (snapshot.hasError) {
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Text('تېروتنه: ${snapshot.error}'),
+            ),
+          );
+        }
+        final items = (snapshot.data ?? []).whereType<BookRow>().toList();
+        switch (_level) {
+          case 0:
+            return _buildFacultiesLevel(items);
+          case 1:
+            return _buildDepartmentsLevel(items);
+          case 2:
+            return _buildSemestersLevel(items);
+          default:
+            return _buildBooksLevel(items);
+        }
+      },
+    );
+  }
+
+  /// Reading books: the plain flat list, unchanged.
+  Widget _buildReadingBody() {
+    return FutureBuilder<List<dynamic>>(
+      future: _future,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState == ConnectionState.waiting) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        if (snapshot.hasError) {
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Text('تېروتنه: ${snapshot.error}'),
+            ),
+          );
+        }
+        final items = snapshot.data ?? [];
+        if (items.isEmpty) {
+          return const Center(
+            child: Text('تر اوسه هېڅ کتاب نشته — د + تڼۍ وکاروئ.'),
+          );
+        }
+        final filtered = _filtered(items);
+        return ListView.builder(
+          itemCount: filtered.length,
+          itemBuilder: (context, index) => _bookCard(filtered[index]),
+        );
+      },
     );
   }
 }
 
 /// Add / edit form for one book.
 class BookFormScreen extends StatefulWidget {
-  const BookFormScreen({super.key, required this.kind, this.existing});
+  const BookFormScreen({
+    super.key,
+    required this.kind,
+    this.existing,
+    this.initialDepartmentId,
+    this.initialSemester,
+  });
 
   final BookKind kind;
   final dynamic existing; // BookRow or ReadingBookRow, or null for new.
+
+  /// Prefill when adding from a drill-down position (the department /
+  /// semester the admin is already viewing). Ignored when editing.
+  final String? initialDepartmentId;
+  final int? initialSemester;
 
   @override
   State<BookFormScreen> createState() => _BookFormScreenState();
@@ -432,6 +727,10 @@ class _BookFormScreenState extends State<BookFormScreen> {
       _hasPermission = e.hasPermission;
       _isArchived = e.isArchived;
     }
+    // New book from a drill-down position: prefill its department
+    // and semester (an edit keeps its own values).
+    _departmentId ??= widget.initialDepartmentId;
+    _semesterNumber ??= widget.initialSemester;
     if (widget.kind == BookKind.university) {
       // Departments for the dropdown. A failure here only leaves the
       // dropdown empty; the admin can still save with no department.
