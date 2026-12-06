@@ -433,7 +433,8 @@ class _BooksScreenState extends State<BooksScreen> {
     );
   }
 
-  /// Search box above the book list (books level only).
+  /// Search box above the book list (books level, and the
+  /// reading-books list too).
   Widget _buildSearchBox() {
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
@@ -466,6 +467,10 @@ class _BooksScreenState extends State<BooksScreen> {
         ? item.isArchived
         : (item as ReadingBookRow).isArchived;
     final downloads = item is BookRow ? item.downloadCount : null;
+    // Publication year (real data; null = unknown, never guessed).
+    // Shown for university and reading books alike.
+    final year =
+        item is BookRow ? item.year : (item as ReadingBookRow).year;
     // The book's linked subject (name + real credits). University
     // books only — reading books have no subject links. No linked
     // subject -> no second line at all (never a fake number).
@@ -481,7 +486,7 @@ class _BooksScreenState extends State<BooksScreen> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
-              '$author${downloads != null ? ' — ډاونلوډ: $downloads' : ''}${archived ? ' — آرشیف' : ''}',
+              '$author${year != null ? ' — $year' : ''}${downloads != null ? ' — ډاونلوډ: $downloads' : ''}${archived ? ' — آرشیف' : ''}',
             ),
             if (linked != null) ...[
               const SizedBox(height: 4),
@@ -709,7 +714,8 @@ class _BooksScreenState extends State<BooksScreen> {
     );
   }
 
-  /// Reading books: the plain flat list, unchanged.
+  /// Reading books: flat list with the same search box + count line
+  /// as the course-books level (no faculty/department — just search).
   Widget _buildReadingBody() {
     return FutureBuilder<List<dynamic>>(
       future: _future,
@@ -726,15 +732,55 @@ class _BooksScreenState extends State<BooksScreen> {
           );
         }
         final items = snapshot.data ?? [];
-        if (items.isEmpty) {
-          return const Center(
-            child: Text('تر اوسه هېڅ کتاب نشته — د + تڼۍ وکاروئ.'),
-          );
-        }
         final filtered = _filtered(items);
-        return ListView.builder(
-          itemCount: filtered.length,
-          itemBuilder: (context, index) => _bookCard(filtered[index]),
+        return Column(
+          children: [
+            _buildSearchBox(),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: Text(
+                  filtered.length == items.length
+                      ? '${items.length} کتابونه'
+                      : '${filtered.length} کتابونه (ټول: ${items.length})',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+              ),
+            ),
+            if (items.isEmpty)
+              const Expanded(
+                child: Center(
+                  child: Text('تر اوسه هېڅ کتاب نشته — د + تڼۍ وکاروئ.'),
+                ),
+              )
+            else if (filtered.isEmpty)
+              Expanded(
+                child: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text('هېڅ کتاب ونه موندل شو'),
+                      if (_query.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        TextButton(
+                          onPressed: _clearSearch,
+                          child: const Text('سرچ پاک کړئ'),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              )
+            else
+              Expanded(
+                child: ListView.builder(
+                  itemCount: filtered.length,
+                  itemBuilder: (context, index) =>
+                      _bookCard(filtered[index]),
+                ),
+              ),
+          ],
         );
       },
     );
